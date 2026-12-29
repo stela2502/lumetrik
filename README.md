@@ -24,7 +24,7 @@ Outputs: command.json, system.json, resources.tsv, processes.tsv, stdout.log, st
 ## CI and release
 
 GitHub Actions compiles and tests the native release targets on Linux (static
-MUSL x86-64 and ARM64), Windows x86-64, and macOS (Intel and Apple Silicon).
+MUSL x86-64 and ARM64), Windows x86-64, and macOS (Intel; Apple Silicon temporarily disabled in CI).
 Pushing a tag matching the version in Cargo.toml automatically publishes
 versioned executables, SHA256 files, build metadata and a multi-architecture
 Linux OCI image.
