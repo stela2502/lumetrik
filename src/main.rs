@@ -15,6 +15,6 @@ pub struct Cli {
 fn main() -> std::process::ExitCode {
     match benchmark::Benchmark::run(Cli::parse()) {
         Ok(status) => std::process::ExitCode::from(status.clamp(0,255) as u8),
-        Err(e) => { eprintln!("benchmark-runner: {e}"); std::process::ExitCode::FAILURE }
+        Err(e) => { eprintln!("lumetrik: {e}"); std::process::ExitCode::FAILURE }
     }
 }

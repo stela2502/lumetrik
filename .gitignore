@@ -8,8 +8,6 @@
 
 # Generated benchmark results
 /results/
-/benchmark-runner/test-results/
-/benchmark-runner/test-memory/
 
 # Rust build artifacts
 target/
@@ -23,3 +21,4 @@ __pycache__/
 
 /test-results/
 /test-memory/
+/dist/

@@ -1,7 +1,7 @@
 #[test]
 fn records_exit_and_logs() {
-    let out = std::env::temp_dir().join(format!("benchmark-runner-test-{}",std::process::id()));
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_benchmark-runner"));
+    let out = std::env::temp_dir().join(format!("lumetrik-test-{}",std::process::id()));
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_lumetrik"));
     cmd.arg("--output").arg(&out).args(["--interval-ms","20","--"]);
     #[cfg(windows)]
     cmd.args(["cmd.exe","/C","echo hello & exit /b 7"]);
