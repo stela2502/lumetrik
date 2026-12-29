@@ -1,0 +1,159 @@
+name: Benchmark runner CI and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            suffix: ''
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            suffix: ''
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            suffix: .exe
+          - os: macos-15
+            target: aarch64-apple-darwin
+            suffix: ''
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            suffix: ''
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      SUFFIX: ${{ matrix.suffix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust target
+        run: |
+          rustup update stable --no-self-update
+          rustup override set stable
+          rustup target add "$TARGET"
+      - name: Install MUSL linker
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          upper=${TARGET^^}
+          echo "CARGO_TARGET_${upper//-/_}_LINKER=musl-gcc" >> "$GITHUB_ENV"
+      - name: Check release tag
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | python -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "benchmark-runner"))')
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo version v$version" >&2
+            exit 1
+          fi
+      - name: Test release target
+        run: cargo test --release --locked --target "$TARGET"
+      - name: Build release target
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Check executable
+        run: |
+          binary="target/$TARGET/release/benchmark-runner$SUFFIX"
+          [[ "$("$binary" --version | tr -d '\r')" == "benchmark-runner $VERSION" ]]
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            file "$binary"
+            if readelf -lW "$binary" | grep 'INTERP'; then
+              echo "Unexpected ELF interpreter" >&2
+              exit 1
+            fi
+            if readelf -dW "$binary" | grep '(NEEDED)'; then
+              echo "Unexpected shared library dependency" >&2
+              exit 1
+            fi
+          fi
+      - name: Package binary, checksum and build metadata
+        run: |
+          mkdir -p dist
+          asset="benchmark-runner-v$VERSION-$TARGET$SUFFIX"
+          cp "target/$TARGET/release/benchmark-runner$SUFFIX" "dist/$asset"
+          (cd dist && python -c 'import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); pathlib.Path(p.name+".sha256").write_text(hashlib.sha256(p.read_bytes()).hexdigest()+"  "+p.name+"\n", encoding="ascii", newline="\n")' "$asset")
+          {
+            echo "commit=$GITHUB_SHA"
+            echo "target=$TARGET"
+            echo "runner=$RUNNER_OS/$RUNNER_ARCH"
+            rustc -vV
+            cargo -V
+          } > "dist/$asset.build.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-runner-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: benchmark-runner-*
+          path: dist
+          merge-multiple: true
+      - name: Check release assets
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refusing to overwrite it." >&2
+            exit 1
+          fi
+          cd dist
+          sha256sum --check ./*.sha256
+          test "$(find . -maxdepth 1 -name '*.sha256' | wc -l)" -eq 5
+      - name: Prepare OCI image context
+        run: |
+          for target_arch in 'x86_64 amd64' 'aarch64 arm64'; do
+            read -r target arch <<< "$target_arch"
+            mkdir -p "image-context/$arch"
+            install -m 755 "dist/benchmark-runner-$TAG-$target-unknown-linux-musl" "image-context/$arch/benchmark-runner"
+          done
+          cp container/Dockerfile image-context/
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:$TAG" >> "$GITHUB_ENV"
+      - name: Smoke test container
+        run: |
+          docker buildx build --platform linux/amd64 --load -t "$IMAGE" image-context
+          test "$(docker run --rm "$IMAGE" --version)" = "benchmark-runner ${TAG#v}"
+          out=$(mktemp -d)
+          docker run --rm -v "$out:/output" "$IMAGE" --output /output -- sh -c 'echo hello; sleep 1'
+          grep -q hello "$out/stdout.log"
+          python -c 'import json,sys; assert json.load(open(sys.argv[1]))["success"]' "$out/summary.json"
+      - name: Publish multi-architecture OCI image
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --use --driver docker-container
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=${TAG#v}" \
+            --metadata-file image-metadata.json -t "$IMAGE" image-context
+          docker buildx imagetools inspect "$IMAGE" > "dist/benchmark-runner-$TAG.image.txt"
+          cp image-metadata.json "dist/benchmark-runner-$TAG.image.json"
+      - name: Publish GitHub release
+        run: |
+          gh release create "$TAG" --verify-tag --generate-notes \
+            --notes "OCI image: $IMAGE. Use the versioned static Linux binary inside analysis containers." \
+            dist/*
